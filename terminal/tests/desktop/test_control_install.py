@@ -73,6 +73,42 @@ class ControlModeTests(unittest.TestCase):
             S.run([sys.executable, str(tool), "--help"], check=False)
         runner.assert_called_once()
 
+    def test_the_draft_layer_tools_behind_the_interpreters_own_flags_may_run(self):
+        # #7875: qwen4_gguf_mtp_rt starts its three tools as `python -I -B tools/mtp_fetch.py ...`.  The check has to look past the
+        # flags to the script; what it cannot name stays refused: a module, a string of code, a script elsewhere, or no script at all.
+        S = self.S
+        done = subprocess.CompletedProcess([], 0)
+        for rel in S.qwen4_family.GGUF_MTP_CHAIN:
+            cmd = [sys.executable, "-I", "-B", str(ROOT / rel), "--help"]
+            self.assertEqual(S.bundled_tool(cmd), str(ROOT / rel), cmd)
+            with self.subTest(allowed=rel), mock.patch.object(S.subprocess, "run", return_value=done) as runner:
+                S.run(cmd, check=False)
+                runner.assert_called_once()
+        for refused in (
+            [sys.executable, "-I", "-B", "-m", "pip", "install", "numpy"],
+            [sys.executable, "-I", "-c", "import os"],
+            [sys.executable, "-I", "-B", str(self.home / "evil.py")],                 # a script outside the bundled tools, behind flags
+            [sys.executable, "-I", "-B"],                                             # flags and nothing to run
+            [sys.executable, "-W", "ignore", str(ROOT / "tools" / "mtp_fetch.py")],   # a flag that takes a value: "-W ignore" is not ours to skip
+        ):
+            with self.subTest(refused=refused), mock.patch.object(S.subprocess, "run", side_effect=AssertionError("ran")):
+                with self.assertRaises(S.acquisition.AcquisitionRefused):
+                    S.run(refused)
+
+    def test_a_refused_draft_layer_step_leaves_the_install_going_with_mtp_off(self):
+        # The draft layer is optional by qwen4_gguf_mtp_rt's own contract: a step that cannot run (a refused one included) is one
+        # warning and MTP off, never a failed install (#7870: AcquisitionRefused is a RuntimeError, so it escaped the handler).
+        S = self.S
+        folder = Path(self.tmp.name) / "model"
+        folder.mkdir()
+        warned = []
+        refused = S.acquisition.AcquisitionRefused("the desktop app's installer only runs its bundled preparation tools; python -I")
+        with mock.patch.object(S, "run", side_effect=refused), \
+                mock.patch.object(S, "warn", lambda *a, **k: warned.append(" ".join(str(x) for x in a))), \
+                mock.patch.object(S, "say", lambda *a, **k: None):
+            self.assertIsNone(S.qwen4_gguf_mtp_rt(folder))
+        self.assertTrue([w for w in warned if "MTP is off for this build" in w], warned)
+
     def test_the_mac_preparation_tools_in_metal_tools_may_run_and_nothing_else_beside_them(self):
         # mac_repack() and mac_stream run metal/tools/metal_repack.py and stream_experts.py (mac_tools_dir() = ROOT/metal/tools): the bundled Mac tools, like tools/*.py
         S = self.S

@@ -1183,16 +1183,34 @@ def net_fail(e: "netpolicy.NetFailure", url: str, what=None):
     fail(e.headline(netpolicy.what_words(what)), e.next_step() + extra)
 
 
+# The interpreter's own flags a bundled tool may be started behind (`python -I -B tools/mtp_fetch.py ...`, #7875): they change how
+# the interpreter runs, never what it runs.  Only flags that take no value are here, so the argument after them is still an argument
+# of ours to check; "-m" and "-c" are deliberately absent, a module or a string of code is not a bundled tool.
+PY_TOOL_FLAGS = frozenset({"-I", "-B", "-E", "-S", "-u", "-q", "-O", "-OO"})
+
+
+def bundled_tool(argv: list[str]) -> str | None:
+    """The script an interpreter call runs: the first argument after the interpreter's own flags.  None when the call names a
+    module (-m), a string of code (-c) or no script at all, and when a flag that takes a value stands in the way: none of those
+    is one of the bundled preparation tools, so the caller refuses them."""
+    for a in argv[1:]:
+        if a in PY_TOOL_FLAGS:
+            continue
+        return None if a.startswith("-") else a
+    return None
+
+
 def run(cmd, cwd=None, env=None, check=True, quiet=False):
     """An install, build or preparation step (pip, cmake, a package manager, tools/*.py): never part of a start."""
     acquisition.require("an install or build step (" + Path(str(cmd[0])).name + ")")
     if CONTROL:                                        # the app: only this Python running a bundled tool (or strata-hy4/strata-inkling/strata-ling32 --export-tokenizer)
         argv = [str(c) for c in cmd]
         hy4_tok = len(argv) >= 2 and Path(argv[0]).name.lower() in ("strata-hy4", "strata-hy4.exe", "strata-inkling", "strata-inkling.exe", "strata-ling32", "strata-ling32.exe") and argv[1] == "--export-tokenizer"
-        if not hy4_tok and (len(argv) < 2 or os.path.normcase(argv[0]) != os.path.normcase(sys.executable) or argv[1] == "-m" or
-                Path(argv[1]).resolve().parent not in ((ROOT / "tools").resolve(), (engine_src() / "metal" / "tools").resolve())):
+        tool = bundled_tool(argv)
+        if not hy4_tok and (tool is None or os.path.normcase(argv[0]) != os.path.normcase(sys.executable) or
+                Path(tool).resolve().parent not in ((ROOT / "tools").resolve(), (engine_src() / "metal" / "tools").resolve())):
             raise acquisition.AcquisitionRefused("the desktop app's installer only runs its bundled preparation tools; "
-                                                 + " ".join(argv[:2]))
+                                                 + " ".join([argv[0], tool if tool is not None else (argv[1] if len(argv) > 1 else "")]))
     say("  > " + " ".join(str(c) for c in cmd))
     env = dict(os.environ if env is None else env)
     inherited = (env.get("STRATA_EXIT_WITH_PARENT") or "").strip()
@@ -11425,7 +11443,7 @@ def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
         for what, cmd in steps:
             say(f"  {what} ...")
             run(cmd)
-    except (SystemExit, subprocess.SubprocessError, OSError) as e:
+    except (SystemExit, subprocess.SubprocessError, OSError, acquisition.AcquisitionRefused) as e:
         warn(f"the draft layer could not be prepared ({e}): MTP is off for this build")
         return None
     if not (rt / "dense.bin").is_file():
@@ -11712,7 +11730,7 @@ def qwen4_metal_vision(paths: dict, vision_strata: Path | None) -> bool:
             paths["vision_dir"].mkdir(parents=True, exist_ok=True)
             say("  Converting the picture reader ...")
             run([sys.executable, str(tool), "--strata", str(vision_strata), "--out", str(paths["mmproj"])])
-    except (SystemExit, subprocess.SubprocessError, OSError) as e:
+    except (SystemExit, subprocess.SubprocessError, OSError, acquisition.AcquisitionRefused) as e:
         warn(f"the picture reader could not be prepared ({e}): pictures are off for this build")
         return False
     return paths["mmproj"].is_file()
@@ -11750,7 +11768,7 @@ def qwen4_metal_prepare(paths: dict, strata: Path, ple: Path, tok: dict, mtp_str
             say("  Converting the draft layer ...")
             run([sys.executable, str(qwen4_metal_tool("mtp_to_gguf", "converts the draft layer")), "--strata", str(mtp_strata), "--out", str(paths["mtp_gguf"])])
         paths["mtp_rt"].mkdir(parents=True, exist_ok=True)
-    except (SystemExit, subprocess.SubprocessError, OSError) as e:
+    except (SystemExit, subprocess.SubprocessError, OSError, acquisition.AcquisitionRefused) as e:
         warn(f"the draft layer could not be prepared ({e}): MTP is off for this build")
         return False
     return paths["mtp_gguf"].is_file()
